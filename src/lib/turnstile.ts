@@ -11,7 +11,10 @@
  * - One widget is rendered with `execution: 'execute'` +
  *   `appearance: 'interaction-only'`, so it stays invisible unless Cloudflare
  *   decides a visitor must solve an interactive challenge.
- * - Each message resets and re-executes the widget for a new token.
+ * - A challenge takes ~1.5-2s, so tokens are fetched ahead of time: one on
+ *   first chat interaction (while the visitor types), and the next as soon as
+ *   a message uses the current one. Sending a message normally finds a token
+ *   already waiting. Each token is still used for exactly one message.
  */
 
 const SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
@@ -21,6 +24,9 @@ const TOKEN_TIMEOUT_MS = 10_000;
 
 /** Extended wait once a visitor is shown an interactive challenge to solve. */
 const INTERACTIVE_TIMEOUT_MS = 120_000;
+
+/** Tokens expire after 300s; a prefetched one older than this is thrown away. */
+const TOKEN_MAX_AGE_MS = 240_000;
 
 const LOAD_FAILED_MESSAGE =
   "We couldn't load the security check needed to use the chat. If you use a content or script blocker, please allow challenges.cloudflare.com and try again.";
@@ -79,11 +85,19 @@ interface PendingRequest {
   onInteractive: () => void;
 }
 
+/** A token request running on the widget. `claimed` once a message is waiting on it. */
+interface Inflight {
+  promise: Promise<string>;
+  claimed: boolean;
+}
+
 const siteKey = (import.meta.env.PUBLIC_TURNSTILE_SITE_KEY ?? '').trim();
 
 let scriptPromise: Promise<TurnstileApi> | null = null;
 let widget: Widget | null = null;
 let pending: PendingRequest | null = null;
+let inflight: Inflight | null = null;
+let ready: { token: string; fetchedAt: number } | null = null;
 
 /** Whether Turnstile is configured for this build. */
 export function isTurnstileEnabled(): boolean {
@@ -183,21 +197,49 @@ function getWidget(api: TurnstileApi): Widget {
 }
 
 /**
- * Warm up Turnstile (load the script and render the idle widget) so the
- * first message doesn't pay the full cost. Call on first chat interaction.
- * Safe to call repeatedly; a no-op when Turnstile is disabled.
+ * Warm up Turnstile and fetch a token in the background, so the visitor's
+ * first message doesn't wait for a challenge. Call on chat interaction
+ * (open, focus). Safe to call repeatedly; a no-op when Turnstile is disabled
+ * or a fresh token is already waiting or on its way.
  */
 export function preloadTurnstile(): void {
   if (!isTurnstileEnabled() || typeof window === 'undefined') return;
-  loadScript()
-    .then(getWidget)
-    .catch(() => {
-      // Surfaced (with a friendly message) when a token is actually requested.
-    });
+  prefetchToken();
+}
+
+function hasFreshToken(): boolean {
+  return ready !== null && Date.now() - ready.fetchedAt < TOKEN_MAX_AGE_MS;
+}
+
+function prefetchToken(): void {
+  if (hasFreshToken() || inflight) return;
+  startRequest();
 }
 
 /**
- * Obtain a fresh single-use Turnstile token for one chat message.
+ * Run the widget for one token. If no message claims it while it runs, the
+ * token is kept as the ready token for the next message. Failures are left
+ * for the next getTurnstileToken() call to retry and report.
+ */
+function startRequest(): Inflight {
+  const entry: Inflight = { promise: executeWidget(), claimed: false };
+  inflight = entry;
+  entry.promise.then(
+    (token) => {
+      if (inflight === entry) inflight = null;
+      if (!entry.claimed) ready = { token, fetchedAt: Date.now() };
+    },
+    () => {
+      if (inflight === entry) inflight = null;
+    },
+  );
+  return entry;
+}
+
+/**
+ * Get a single-use Turnstile token for one chat message: the prefetched one
+ * if it's still fresh, else the request already running, else a new one.
+ * Then starts fetching the token for the following message.
  *
  * Resolves to null when Turnstile is disabled. Rejects with a TurnstileError
  * (user-facing message) if the script is blocked, the challenge fails or it
@@ -205,7 +247,43 @@ export function preloadTurnstile(): void {
  */
 export function getTurnstileToken(signal?: AbortSignal): Promise<string | null> {
   if (!isTurnstileEnabled()) return Promise.resolve(null);
+  if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
 
+  if (hasFreshToken() && ready) {
+    const { token } = ready;
+    ready = null;
+    prefetchToken();
+    return Promise.resolve(token);
+  }
+  ready = null;
+
+  const entry = inflight ?? startRequest();
+  entry.claimed = true;
+
+  return new Promise<string>((resolve, reject) => {
+    const onAbort = () => {
+      // Nobody is waiting any more: let the token serve the next message.
+      entry.claimed = false;
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    entry.promise.then(
+      (token) => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve(token);
+        prefetchToken();
+      },
+      (error: unknown) => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(error instanceof Error ? error : new TurnstileError(VERIFICATION_FAILED_MESSAGE));
+      },
+    );
+  });
+}
+
+/** Reset and run the widget for one new token, with timeouts. */
+function executeWidget(): Promise<string> {
   // Only one token request can be in flight on the single widget.
   pending?.reject(new TurnstileError(VERIFICATION_FAILED_MESSAGE));
 
@@ -214,7 +292,6 @@ export function getTurnstileToken(signal?: AbortSignal): Promise<string | null> 
 
     const settle = () => {
       clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
       if (pending === request) pending = null;
     };
 
@@ -238,22 +315,12 @@ export function getTurnstileToken(signal?: AbortSignal): Promise<string | null> 
       request.reject(new TurnstileError(TIMEOUT_MESSAGE));
     }
 
-    function onAbort() {
-      request.reject(new DOMException('Aborted', 'AbortError'));
-    }
-
-    if (signal?.aborted) {
-      reject(new DOMException('Aborted', 'AbortError'));
-      return;
-    }
-
     pending = request;
     timer = setTimeout(onTimeout, TOKEN_TIMEOUT_MS);
-    signal?.addEventListener('abort', onAbort, { once: true });
 
     loadScript()
       .then((api) => {
-        if (pending !== request) return; // Already timed out or aborted
+        if (pending !== request) return; // Already timed out
 
         const current = getWidget(api);
         // Tokens are single-use: clear the previous one before re-executing.
