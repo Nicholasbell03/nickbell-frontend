@@ -15,6 +15,9 @@
  *   first chat interaction (while the visitor types), and the next as soon as
  *   a message uses the current one. Sending a message normally finds a token
  *   already waiting. Each token is still used for exactly one message.
+ * - An interactive challenge hit during a background prefetch stays hidden
+ *   until the visitor sends a message, so nobody is interrupted mid-typing.
+ *   It then shows centred over the chat panel, just above the message box.
  */
 
 const SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
@@ -77,6 +80,8 @@ interface Widget {
   id: string;
   container: HTMLDivElement;
   executed: boolean;
+  /** Cloudflare wants the visitor to solve a visible challenge for the current token. */
+  needsInteraction: boolean;
 }
 
 interface PendingRequest {
@@ -134,6 +139,22 @@ function hideWidget(container: HTMLElement): void {
 }
 
 /**
+ * Show an interactive challenge, but only once a message is waiting on it.
+ * Also restarts the interactive timeout, so a challenge that sat hidden
+ * during a prefetch still gives the visitor the full time to solve it.
+ */
+function showChallengeIfWaiting(): void {
+  if (!widget?.needsInteraction || !inflight?.claimed) return;
+  widget.container.style.visibility = 'visible';
+  pending?.onInteractive();
+}
+
+/** Hide a challenge nobody is waiting on any more (the visitor cancelled). */
+function hideUnclaimedChallenge(): void {
+  if (widget && !inflight?.claimed) hideWidget(widget.container);
+}
+
+/**
  * Return the rendered widget, (re)creating it if needed. Astro's view
  * transitions replace <body>, which detaches the container on navigation,
  * so a disconnected container means the widget must be rendered again.
@@ -152,15 +173,19 @@ function getWidget(api: TurnstileApi): Widget {
 
   const container = document.createElement('div');
   container.dataset.turnstile = 'chat';
-  // Above the chat panel (z-50) so an interactive challenge is reachable.
-  Object.assign(container.style, {
-    position: 'fixed',
-    left: '50%',
-    bottom: '6rem',
-    transform: 'translateX(-50%)',
-    zIndex: '60',
-  });
+  // Matches the chat panel's position and width (see ChatPanel.tsx), centred just
+  // above its message box, and stacked above it (z-50). The challenge only shows
+  // once a message is sent, so the panel is always open by then. The wrapper
+  // ignores clicks so only the challenge itself blocks the panel underneath.
+  container.className =
+    'fixed right-0 bottom-24 z-[60] flex w-full justify-center sm:w-3/5 max-w-[700px] pointer-events-none [&>*]:pointer-events-auto';
+  hideWidget(container);
   document.body.appendChild(container);
+
+  const done = () => {
+    if (widget) widget.needsInteraction = false;
+    hideWidget(container);
+  };
 
   const id = api.render(container, {
     sitekey: siteKey,
@@ -171,19 +196,23 @@ function getWidget(api: TurnstileApi): Widget {
     'refresh-expired': 'manual',
     'response-field': false,
     callback: (token) => {
-      hideWidget(container);
+      done();
       pending?.resolve(token);
     },
     'error-callback': () => {
+      done();
       pending?.reject(new TurnstileError(VERIFICATION_FAILED_MESSAGE));
       // Returning true marks the error as handled by us.
       return true;
     },
     'timeout-callback': () => {
+      done();
       pending?.reject(new TurnstileError(TIMEOUT_MESSAGE));
     },
     'before-interactive-callback': () => {
+      if (widget) widget.needsInteraction = true;
       pending?.onInteractive();
+      showChallengeIfWaiting();
     },
   });
 
@@ -192,7 +221,7 @@ function getWidget(api: TurnstileApi): Widget {
     throw new Error('Turnstile widget failed to render');
   }
 
-  widget = { api, id, container, executed: false };
+  widget = { api, id, container, executed: false, needsInteraction: false };
   return widget;
 }
 
@@ -259,11 +288,13 @@ export function getTurnstileToken(signal?: AbortSignal): Promise<string | null> 
 
   const entry = inflight ?? startRequest();
   entry.claimed = true;
+  showChallengeIfWaiting();
 
   return new Promise<string>((resolve, reject) => {
     const onAbort = () => {
       // Nobody is waiting any more: let the token serve the next message.
       entry.claimed = false;
+      hideUnclaimedChallenge();
       reject(new DOMException('Aborted', 'AbortError'));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -326,7 +357,7 @@ function executeWidget(): Promise<string> {
         // Tokens are single-use: clear the previous one before re-executing.
         if (current.executed) api.reset(current.id);
         current.executed = true;
-        current.container.style.visibility = 'visible';
+        current.needsInteraction = false;
         api.execute(current.container);
       })
       .catch(() => {

@@ -2,24 +2,35 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type TurnstileModule = typeof import('./turnstile');
 
+interface FakeOptions {
+  callback?: (token: string) => void;
+  'before-interactive-callback'?: () => void;
+}
+
 /**
  * A stand-in for Cloudflare's widget: each execute() issues the next token
- * (`token-1`, `token-2`, ...) unless the test holds it back to stay "in flight".
+ * (`token-1`, `token-2`, ...) unless the test holds it back to stay "in flight"
+ * or asks for an interactive challenge the "visitor" must solve first.
  */
 function fakeTurnstile() {
-  let callback: ((token: string) => void) | undefined;
+  let options: FakeOptions = {};
   let issued = 0;
   const held: Array<() => void> = [];
-  const state = { holdNext: false };
+  const state = { holdNext: false, interactiveNext: false };
 
   const api = {
-    render: vi.fn((_container: unknown, options: { callback?: (token: string) => void }) => {
-      callback = options.callback;
+    render: vi.fn((_container: unknown, renderOptions: FakeOptions) => {
+      options = renderOptions;
       return 'widget-1';
     }),
     execute: vi.fn(() => {
-      const issue = () => callback?.(`token-${++issued}`);
-      if (state.holdNext) held.push(issue);
+      const issue = () => options.callback?.(`token-${++issued}`);
+      if (state.interactiveNext) {
+        // Cloudflare wants a human: the token only comes once it's "solved".
+        state.interactiveNext = false;
+        queueMicrotask(() => options['before-interactive-callback']?.());
+        held.push(issue);
+      } else if (state.holdNext) held.push(issue);
       else queueMicrotask(issue);
     }),
     reset: vi.fn(),
@@ -113,5 +124,67 @@ describe('turnstile token prefetching', () => {
     fake.releaseHeld();
     await flush();
     await expect(turnstile.getTurnstileToken()).resolves.toBe('token-1');
+  });
+});
+
+describe('turnstile interactive challenges', () => {
+  let turnstile: TurnstileModule;
+  let fake: ReturnType<typeof fakeTurnstile>;
+  let container: { style: { visibility?: string } };
+
+  beforeEach(async () => {
+    vi.resetModules();
+    vi.stubEnv('PUBLIC_TURNSTILE_SITE_KEY', 'test-site-key');
+    fake = fakeTurnstile();
+    vi.stubGlobal('window', { turnstile: fake.api });
+    vi.stubGlobal('document', {
+      createElement: () => {
+        container = { style: {} };
+        return Object.assign(container, { dataset: {}, isConnected: true, remove: vi.fn() });
+      },
+      body: { appendChild: vi.fn() },
+    });
+    turnstile = await import('./turnstile');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps a challenge hidden while the visitor types, and shows it once they send', async () => {
+    fake.state.interactiveNext = true;
+    turnstile.preloadTurnstile();
+    await flush();
+    expect(container.style.visibility).toBe('hidden');
+
+    const sending = turnstile.getTurnstileToken();
+    expect(container.style.visibility).toBe('visible');
+
+    fake.releaseHeld(); // the visitor solves it
+    await expect(sending).resolves.toBe('token-1');
+    expect(container.style.visibility).toBe('hidden');
+  });
+
+  it('shows a challenge straight away when a message is already waiting', async () => {
+    fake.state.interactiveNext = true;
+    const sending = turnstile.getTurnstileToken();
+    await flush();
+    expect(container.style.visibility).toBe('visible');
+
+    fake.releaseHeld();
+    await expect(sending).resolves.toBe('token-1');
+  });
+
+  it('hides the challenge again if the visitor cancels the message', async () => {
+    fake.state.interactiveNext = true;
+    const controller = new AbortController();
+    const sending = turnstile.getTurnstileToken(controller.signal);
+    await flush();
+    expect(container.style.visibility).toBe('visible');
+
+    controller.abort();
+    await expect(sending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(container.style.visibility).toBe('hidden');
   });
 });
